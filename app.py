@@ -47,6 +47,8 @@ class User(Base):
     assigned_classes=Column(String(300), default='')
     active=Column(Integer, default=1)
     must_change_password=Column(Integer, default=0)
+    photo_data=Column(LargeBinary, nullable=True)
+    photo_mime=Column(String(120), default='image/jpeg')
 
 class Employee(Base):
     __tablename__='employees'
@@ -67,7 +69,17 @@ class Student(Base):
     active=Column(Integer, default=1)
     parent_id=Column(Integer, ForeignKey('users.id'), nullable=False)
     created_by=Column(Integer, ForeignKey('users.id'), nullable=False)
+    admission_date=Column(Date, nullable=True)
     parent=relationship('User', foreign_keys=[parent_id])
+
+
+class Holiday(Base):
+    __tablename__='school_holidays'
+    id=Column(Integer, primary_key=True)
+    holiday_date=Column(Date, nullable=False, unique=True)
+    title=Column(String(180), nullable=False)
+    details=Column(Text, default='')
+    created_at=Column(DateTime, default=datetime.utcnow)
 
 class Attendance(Base):
     __tablename__='attendance'
@@ -174,6 +186,14 @@ def migrate_schema():
         student_cols = {c['name'] for c in inspector.get_columns('students')}
         if 'active' not in student_cols:
             conn.execute(text('ALTER TABLE students ADD COLUMN active INTEGER DEFAULT 1'))
+        user_cols = {c['name'] for c in inspector.get_columns('users')}
+        if 'photo_data' not in user_cols:
+            conn.execute(text('ALTER TABLE users ADD COLUMN photo_data BYTEA'))
+        if 'photo_mime' not in user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN photo_mime VARCHAR(120) DEFAULT 'image/jpeg'"))
+        if 'admission_date' not in student_cols:
+            conn.execute(text('ALTER TABLE students ADD COLUMN admission_date DATE'))
+        conn.execute(text('UPDATE students SET admission_date = CURRENT_DATE WHERE admission_date IS NULL'))
         result_cols = {c['name'] for c in inspector.get_columns('results')}
         if 'remarks' not in result_cols:
             conn.execute(text("ALTER TABLE results ADD COLUMN remarks TEXT DEFAULT ''"))
@@ -235,7 +255,7 @@ def seed():
             db.add(t); db.commit()
             parent=User(name='Demo Parent',email='parent.demo@gpischandauli.in',password_hash=generate_password_hash('Parent@123'),role='parent',phone='9876500002',must_change_password=1)
             db.add(parent); db.commit()
-            st=Student(name='Aarav Sharma',admission_no='GPI-DEMO-1001',class_name='5',section='A',parent_id=parent.id,created_by=t.id)
+            st=Student(name='Aarav Sharma',admission_no='GPI-DEMO-1001',class_name='5',section='A',parent_id=parent.id,created_by=t.id,admission_date=date(2026,4,1))
             db.add(st); db.commit()
             db.add(Notice(title='Welcome to Gyan Pravah Digital Campus',body='This is a sample class notice. Your teacher will share class updates here.',target_class='5-A',created_by=t.id))
             db.add(Homework(class_name='5',section='A',subject='English',title='Reading Practice',details='Read the assigned chapter and write five new vocabulary words.',homework_type='Practice',created_by=t.id))
@@ -260,12 +280,12 @@ def academic_session_for(day):
 
 
 def class_key(s): return f'{s.class_name}-{s.section}'
-def school_working_days(start,end):
-    # Default school calendar: Monday-Saturday; Sundays excluded. Admin holiday calendar can refine this later.
+def school_working_days(start,end,holidays=None):
     if end < start: return 0
-    return sum(1 for n in range((end-start).days+1) if (start+__import__('datetime').timedelta(days=n)).weekday()!=6)
-def attendance_percentage(rows,start,end):
-    working=school_working_days(start,end)
+    closed=set(holidays or [])
+    return sum(1 for n in range((end-start).days+1) if (start+__import__('datetime').timedelta(days=n)).weekday()!=6 and (start+__import__('datetime').timedelta(days=n)) not in closed)
+def attendance_percentage(rows,start,end,holidays=None):
+    working=school_working_days(start,end,holidays)
     attended=sum(1 for a in rows if a.status in ['Present','Late'] and start<=a.day<=end)
     return round(attended/working*100,1) if working else 0
 def teacher_can(u, cls): return u.role=='admin' or cls in [x.strip() for x in (u.assigned_classes or '').split(',') if x.strip()]
@@ -316,7 +336,7 @@ def dashboard(request:Request,db:Session=Depends(get_db)):
     if u.must_change_password: return redirect('/change-password')
     if u.role=='admin':
         stats={'students':db.query(Student).count(),'teachers':db.query(User).filter_by(role='teacher',active=1).count(),'parents':db.query(User).filter_by(role='parent',active=1).count(),'employees':db.query(Employee).filter_by(active=1).count(),'notices':db.query(Notice).filter_by(target_class='ALL').count(),'enquiries':db.query(AdmissionEnquiry).count(),'events':db.query(SchoolEvent).count()}
-        return page(request,'admin.html',user=u,stats=stats,teachers=db.query(User).filter_by(role='teacher').order_by(User.name).all(),content={x.key:x.value for x in db.query(SiteContent).all()},notices=db.query(Notice).filter_by(target_class='ALL').order_by(Notice.created_at.desc()).all(),enquiries=db.query(AdmissionEnquiry).order_by(AdmissionEnquiry.created_at.desc()).limit(50).all(),events=db.query(SchoolEvent).order_by(SchoolEvent.event_date).all())
+        return page(request,'admin.html',user=u,stats=stats,teachers=db.query(User).filter_by(role='teacher').order_by(User.name).all(),content={x.key:x.value for x in db.query(SiteContent).all()},notices=db.query(Notice).filter_by(target_class='ALL').order_by(Notice.created_at.desc()).all(),enquiries=db.query(AdmissionEnquiry).order_by(AdmissionEnquiry.created_at.desc()).limit(50).all(),events=db.query(SchoolEvent).order_by(SchoolEvent.event_date).all(),holidays=db.query(Holiday).order_by(Holiday.holiday_date).all())
     if u.role=='teacher':
         students=[s for s in db.query(Student).filter_by(active=1).all() if teacher_can(u,class_key(s))]
         class_keys=[x.strip() for x in (u.assigned_classes or '').split(',') if x.strip()]
@@ -330,28 +350,82 @@ def dashboard(request:Request,db:Session=Depends(get_db)):
     if class_keys:
         notices += db.query(Notice).filter(Notice.target_class.in_(class_keys)).order_by(Notice.created_at.desc()).all()
     attendance=db.query(Attendance).filter(Attendance.student_id.in_(ids)).order_by(Attendance.day.desc()).all() if ids else []
+    holiday_dates=[h.holiday_date for h in db.query(Holiday).filter(Holiday.holiday_date<=date.today()).all()]
     results=db.query(Result).filter(Result.student_id.in_(ids),Result.academic_session==academic_session_for(date.today()),Result.published==1).order_by(Result.exam,Result.subject).all() if ids else []
     homework=db.query(Homework).filter(Homework.class_name.in_([s.class_name for s in students])).order_by(Homework.created_at.desc()).all() if students else []
     today=date.today(); month_records={}; year_records={}
+    class_teacher_map={}
+    for teacher in db.query(User).filter_by(role='teacher',active=1).all():
+        for assigned in [x.strip() for x in (teacher.assigned_classes or '').split(',') if x.strip()]:
+            class_teacher_map.setdefault(assigned,[]).append(teacher)
     for s in students:
         rows=[a for a in attendance if a.student_id==s.id]
         session_start=date(today.year if today.month>=4 else today.year-1,4,1)
         session_end=date(session_start.year+1,4,1)
         session_rows=[a for a in rows if session_start<=a.day<session_end]
+        admission_start=s.admission_date or session_start
         monthwise=[]
         for offset in range(12):
             m=(4+offset-1)%12+1; y=session_start.year+(1 if m<4 else 0)
             first=date(y,m,1); last=date(y+1,1,1)-date.resolution if m==12 else date(y,m+1,1)-date.resolution
-            if first>today: month_pct=0
-            else: month_pct=attendance_percentage(rows,first,min(last,today))
+            calc_start=max(first,admission_start)
+            if first>today or calc_start>min(last,today): month_pct=0
+            else: month_pct=attendance_percentage(rows,calc_start,min(last,today),holiday_dates)
             mr=[a for a in session_rows if a.day.year==y and a.day.month==m]
             monthwise.append({'label':date(y,m,1).strftime('%b'),'percentage':month_pct,'records':len([a for a in mr if a.status in ['Present','Absent','Late']])})
         previous_month=(today.month-1) if today.month>1 else 12
         previous_year=today.year if today.month>1 else today.year-1
         prev_start=date(previous_year,previous_month,1); prev_end=(date(today.year,today.month,1)-date.resolution)
         curr_start=date(today.year,today.month,1)
-        month_records[s.id]={'current':attendance_percentage(rows,curr_start,today),'previous':attendance_percentage(rows,prev_start,prev_end),'year':attendance_percentage(rows,session_start,today),'rows':rows,'monthwise':monthwise,'session':academic_session_for(today)}
-    return page(request,'parent.html',user=u,students=students,notices=notices,attendance=attendance,results=results,homework=homework,attendance_summary=month_records,events=db.query(SchoolEvent).filter(SchoolEvent.event_date>=today).order_by(SchoolEvent.event_date).limit(8).all(),today=today)
+        calc_session_start=max(session_start,admission_start)
+        calc_curr_start=max(curr_start,admission_start)
+        calc_prev_start=max(prev_start,admission_start)
+        working_days=school_working_days(admission_start,today,holiday_dates) if admission_start<=today else 0
+        present_days=sum(1 for a in rows if a.status in ['Present','Late'] and admission_start<=a.day<=today)
+        month_records[s.id]={'current':attendance_percentage(rows,calc_curr_start,today,holiday_dates),'previous':attendance_percentage(rows,calc_prev_start,prev_end,holiday_dates),'year':attendance_percentage(rows,calc_session_start,today,holiday_dates),'overall':attendance_percentage(rows,admission_start,today,holiday_dates),'rows':rows,'monthwise':monthwise,'session':academic_session_for(today),'admission_date':admission_start,'working_days':working_days,'present_days':present_days,'holidays':len([h for h in holiday_dates if admission_start<=h<=today])}
+    return page(request,'parent.html',user=u,students=students,notices=notices,attendance=attendance,results=results,homework=homework,attendance_summary=month_records,class_teacher_map=class_teacher_map,holidays=db.query(Holiday).filter(Holiday.holiday_date>=today).order_by(Holiday.holiday_date).all(),events=db.query(SchoolEvent).filter(SchoolEvent.event_date>=today).order_by(SchoolEvent.event_date).limit(8).all(),today=today)
+
+@app.post('/admin/holidays')
+def add_holiday(request:Request,holiday_date:str=Form(...),title:str=Form(...),details:str=Form(''),db:Session=Depends(get_db)):
+    require_role(request,db,['admin'])
+    d=date.fromisoformat(holiday_date)
+    existing=db.query(Holiday).filter_by(holiday_date=d).first()
+    if existing:
+        existing.title=title.strip(); existing.details=details.strip()
+    else:
+        db.add(Holiday(holiday_date=d,title=title.strip(),details=details.strip()))
+    db.commit(); return redirect('/dashboard#holidays')
+
+@app.post('/admin/holidays/{hid}/update')
+def update_holiday(hid:int,request:Request,holiday_date:str=Form(...),title:str=Form(...),details:str=Form(''),db:Session=Depends(get_db)):
+    require_role(request,db,['admin'])
+    h=db.query(Holiday).filter_by(id=hid).first()
+    if not h: raise HTTPException(404,'Holiday not found')
+    d=date.fromisoformat(holiday_date)
+    conflict=db.query(Holiday).filter(Holiday.holiday_date==d,Holiday.id!=hid).first()
+    if conflict: raise HTTPException(400,'A holiday already exists on this date')
+    h.holiday_date=d; h.title=title.strip(); h.details=details.strip(); db.commit(); return redirect('/dashboard#holidays')
+
+@app.post('/admin/holidays/{hid}/delete')
+def delete_holiday(hid:int,request:Request,db:Session=Depends(get_db)):
+    require_role(request,db,['admin'])
+    h=db.query(Holiday).filter_by(id=hid).first()
+    if h: db.delete(h); db.commit()
+    return redirect('/dashboard#holidays')
+
+@app.post('/teacher/profile/photo')
+async def teacher_profile_photo(request:Request,photo:UploadFile=File(...),db:Session=Depends(get_db)):
+    u=require_role(request,db,['teacher'])
+    if photo.content_type not in ['image/jpeg','image/png','image/webp']: raise HTTPException(400,'Upload a JPG, PNG or WebP photo')
+    data=await photo.read()
+    if len(data)>4*1024*1024: raise HTTPException(400,'Photo must be 4 MB or smaller')
+    u.photo_data=data; u.photo_mime=photo.content_type; db.commit(); return redirect('/dashboard')
+
+@app.get('/profile-photo/{uid}')
+def profile_photo(uid:int,db:Session=Depends(get_db)):
+    u=db.query(User).filter_by(id=uid).first()
+    if not u or not u.photo_data: return Response(status_code=404)
+    return Response(content=u.photo_data,media_type=u.photo_mime or 'image/jpeg',headers={'Cache-Control':'private, max-age=300'})
 
 @app.get('/admin/teachers',response_class=HTMLResponse)
 def teachers_page(request:Request,db:Session=Depends(get_db)):
@@ -449,7 +523,7 @@ def teacher_students(request:Request,db:Session=Depends(get_db)):
     return page(request,'teacher_students.html',user=u,students=students,today=date.today().isoformat())
 
 @app.post('/teacher/students')
-def create_student(request:Request,student_name:str=Form(...),admission_no:str=Form(...),class_key_value:str=Form(...),parent_name:str=Form(...),parent_email:str=Form(...),parent_phone:str=Form(''),parent_password:str=Form(...),db:Session=Depends(get_db)):
+def create_student(request:Request,student_name:str=Form(...),admission_no:str=Form(...),class_key_value:str=Form(...),parent_name:str=Form(...),parent_email:str=Form(...),parent_phone:str=Form(''),parent_password:str=Form(...),admission_date:str=Form(...),db:Session=Depends(get_db)):
     u=require_role(request,db,['teacher']); cls=class_key_value
     if '-' not in cls: raise HTTPException(400,'Select a valid assigned class')
     class_name,section=cls.split('-',1)
@@ -461,7 +535,15 @@ def create_student(request:Request,student_name:str=Form(...),admission_no:str=F
     if parent and parent.role!='parent': raise HTTPException(400,'Email already belongs to another account')
     if not parent:
         parent=User(name=parent_name,email=email,password_hash=generate_password_hash(parent_password),role='parent',phone=parent_phone,must_change_password=1); db.add(parent); db.commit()
-    db.add(Student(name=student_name,admission_no=admission_no,class_name=class_name,section=section,parent_id=parent.id,created_by=u.id)); db.commit(); return redirect('/teacher/students')
+    db.add(Student(name=student_name,admission_no=admission_no,class_name=class_name,section=section,parent_id=parent.id,created_by=u.id,admission_date=date.fromisoformat(admission_date))); db.commit(); return redirect('/teacher/students')
+
+@app.post('/teacher/students/{sid}/admission-date')
+def update_student_admission_date(sid:int,request:Request,admission_date:str=Form(...),db:Session=Depends(get_db)):
+    u=require_role(request,db,['teacher']); st=db.query(Student).filter_by(id=sid,active=1).first()
+    if not st or not teacher_can(u,class_key(st)): raise HTTPException(403)
+    d=date.fromisoformat(admission_date)
+    if d>date.today(): raise HTTPException(400,'Admission date cannot be in the future')
+    st.admission_date=d; db.commit(); return redirect('/teacher/students')
 
 @app.post('/teacher/students/{sid}/deactivate-parent')
 def deactivate_parent(sid:int,request:Request,db:Session=Depends(get_db)):
@@ -481,7 +563,7 @@ async def save_attendance_register(request:Request,db:Session=Depends(get_db)):
     d=date.fromisoformat(day_value)
     if d>date.today(): raise HTTPException(400,'Future attendance cannot be marked')
     cn,sec=chosen.split('-',1)
-    students=db.query(Student).filter_by(class_name=cn,section=sec,active=1).order_by(Student.name).all()
+    students=db.query(Student).filter_by(class_name=cn,section=sec,active=1).filter((Student.admission_date==None)|(Student.admission_date<=d)).order_by(Student.name).all()
     for st in students:
         status=str(form.get(f'status_{st.id}',''))
         if status not in ['Present','Absent','Late','Leave']: raise HTTPException(400,f'Missing/invalid status for {st.name}')
@@ -496,7 +578,9 @@ def mark_attendance(request:Request,student_id:int=Form(...),day:str=Form(...),s
     u=require_role(request,db,['teacher']); s=db.query(Student).filter_by(id=student_id).first()
     if not s or not teacher_can(u,class_key(s)): raise HTTPException(403)
     if status not in ['Present','Absent','Late','Leave']: raise HTTPException(400)
-    d=date.fromisoformat(day); a=db.query(Attendance).filter_by(student_id=s.id,day=d).first()
+    d=date.fromisoformat(day)
+    if d>date.today() or (s.admission_date and d<s.admission_date): raise HTTPException(400,'Attendance date must be on or after admission date and not in the future')
+    a=db.query(Attendance).filter_by(student_id=s.id,day=d).first()
     if a: a.status=status; a.marked_by=u.id
     else: db.add(Attendance(student_id=s.id,day=d,status=status,marked_by=u.id))
     db.commit(); selected=class_key_value if class_key_value==class_key(s) else class_key(s); return redirect('/teacher/attendance?class_key='+quote(selected)+'&month='+d.strftime('%Y-%m'))
@@ -593,6 +677,7 @@ def attendance_page(request:Request,class_key:str='',month:str='',day:str='',db:
         cn,sec=chosen.split('-',1)
         students=db.query(Student).filter_by(class_name=cn,section=sec,active=1).order_by(Student.name).all()
     start=date(year,mon,1); end=date(year+1,1,1) if mon==12 else date(year,mon+1,1)
+    holiday_dates=[h.holiday_date for h in db.query(Holiday).filter(Holiday.holiday_date<=date.today()).all()]
     rows=db.query(Attendance).filter(Attendance.day>=start,Attendance.day<end).all()
     previous_start=date(year,mon-1,1) if mon>1 else date(year-1,12,1)
     previous_end=start
@@ -606,15 +691,18 @@ def attendance_page(request:Request,class_key:str='',month:str='',day:str='',db:
         sr=[a for a in rows if a.student_id==st.id]
         eligible=[a for a in sr if a.status in ['Present','Absent','Late']]
         month_end=min(end-date.resolution,date.today()) if (year,mon)==(date.today().year,date.today().month) else end-date.resolution
-        pct=attendance_percentage(sr,start,month_end)
+        admission_start=st.admission_date or academic_start
+        pct=attendance_percentage(sr,max(start,admission_start),month_end,holiday_dates)
         annual=[a for a in annual_rows if a.student_id==st.id and a.status in ['Present','Absent','Late']]
         annual_end=min(academic_end-date.resolution,date.today())
-        annual_pct=attendance_percentage(annual,academic_start,annual_end)
+        annual_pct=attendance_percentage(annual,max(academic_start,admission_start),annual_end,holiday_dates)
         previous=[a for a in previous_rows if a.student_id==st.id and a.status in ['Present','Absent','Late']]
-        previous_pct=attendance_percentage(previous,previous_start,previous_end-date.resolution)
+        previous_pct=attendance_percentage(previous,max(previous_start,admission_start),previous_end-date.resolution,holiday_dates)
         summaries.append({'student':st,'percentage':pct,'records':len(eligible),'previous_percentage':previous_pct,'previous_records':len(previous),'annual_percentage':annual_pct,'annual_records':len(annual)})
     selected_day=day if day and day.startswith(f'{year:04d}-{mon:02d}') else (date.today().isoformat() if (year,mon)==(date.today().year,date.today().month) else date(year,mon,1).isoformat())
-    return page(request,'attendance.html',user=u,classes=allowed,chosen=chosen,students=students,year=year,month=mon,month_value=f'{year:04d}-{mon:02d}',rowmap=rowmap,summaries=summaries,academic_session=academic_session_for(date(year,mon,1)),today=date.today().isoformat(),attendance_day=selected_day,day_status={st.id:rowmap.get((st.id,date.fromisoformat(selected_day)),'Unmarked') for st in students})
+    selected_date=date.fromisoformat(selected_day)
+    register_students=[st for st in students if not st.admission_date or st.admission_date<=selected_date]
+    return page(request,'attendance.html',user=u,classes=allowed,chosen=chosen,students=students,register_students=register_students,year=year,month=mon,month_value=f'{year:04d}-{mon:02d}',rowmap=rowmap,summaries=summaries,academic_session=academic_session_for(date(year,mon,1)),today=date.today().isoformat(),attendance_day=selected_day,day_status={st.id:rowmap.get((st.id,selected_date),'Unmarked') for st in register_students})
 
 @app.get('/teacher/results',response_class=HTMLResponse)
 def results_page(request:Request,class_key:str='',db:Session=Depends(get_db)):
